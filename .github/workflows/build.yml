@@ -1,0 +1,20 @@
+name: Build Geode Mod
+on:
+  workflow_dispatch:
+  push:
+    branches: ["**"]
+jobs:
+  build:
+    runs-on: windows-2022
+    name: Build 2.2091 / Geode v6 (Windows)
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Geode Mod
+        uses: geode-sdk/build-geode-mod@main
+        with:
+          combine: false
+          target: Win64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gd-recorder
+          path: ./build/*.geode

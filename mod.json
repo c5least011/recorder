@@ -1,0 +1,61 @@
+{
+  "geode": "6.1.0",
+  "gd": { "win": "2.2091" },
+  "version": "v0.1.0",
+  "id": "c5least.recorder",
+  "name": "GD Recorder",
+  "developer": "c5least",
+  "description": "Live recorder (mic) + offline renderer with a click track synced to the physics ticks. F9 = live, F10 = offline.",
+  "settings": {
+    "ffmpeg-path": {
+      "type": "file",
+      "name": "ffmpeg.exe",
+      "description": "Path to ffmpeg.exe (https://www.gyan.dev/ffmpeg/builds/).",
+      "default": "",
+      "control": { "dialog": "open", "filters": [ { "files": ["*.exe"], "description": "ffmpeg" } ] }
+    },
+    "width":  { "type": "int", "name": "Output width",  "default": 1920, "min": 320, "max": 7680 },
+    "height": { "type": "int", "name": "Output height", "default": 1080, "min": 240, "max": 4320 },
+    "fps":    { "type": "int", "name": "Output FPS",    "default": 60,   "min": 15,  "max": 480 },
+    "codec": {
+      "type": "string", "name": "Encoder",
+      "description": "libx264 = CPU (any PC), h264_nvenc = NVIDIA GPU, h264_amf = AMD GPU, h264_qsv = Intel GPU.",
+      "default": "libx264",
+      "one-of": ["libx264", "h264_nvenc", "h264_amf", "h264_qsv"]
+    },
+    "quality": {
+      "type": "int", "name": "Quality (CRF/CQ, lower = better)",
+      "default": 20, "min": 10, "max": 40
+    },
+    "preset": {
+      "type": "string", "name": "Speed preset (live mode)",
+      "description": "faster = lighter on low-end PCs, slower = smaller file / better picture. Offline mode always uses 'slow'.",
+      "default": "veryfast",
+      "one-of": ["ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow"]
+    },
+    "adaptive": {
+      "type": "bool", "name": "Adaptive capture (live)",
+      "description": "When the encoder falls behind, capture fewer frames (repeating the last one) so the game keeps its FPS.",
+      "default": true
+    },
+    "mic": { "type": "bool", "name": "Record microphone (live)", "default": true },
+    "mic-offset": {
+      "type": "int", "name": "Mic offset (ms)",
+      "description": "Positive = delay the mic. Calibrate once: click near the mic, compare click sound with the video.",
+      "default": 0, "min": -1000, "max": 1000
+    },
+    "click-sound": {
+      "type": "file", "name": "Click sound (offline)",
+      "description": "16-bit PCM .wav. Empty = built-in click.",
+      "default": "",
+      "control": { "dialog": "open", "filters": [ { "files": ["*.wav"], "description": "wav" } ] }
+    },
+    "release-sound": {
+      "type": "file", "name": "Release sound (offline)",
+      "description": "16-bit PCM .wav. Empty = built-in release click.",
+      "default": "",
+      "control": { "dialog": "open", "filters": [ { "files": ["*.wav"], "description": "wav" } ] }
+    },
+    "click-volume": { "type": "float", "name": "Click volume", "default": 0.8, "min": 0.0, "max": 1.0 }
+  }
+}
