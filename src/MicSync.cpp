@@ -2,6 +2,14 @@
 #include <algorithm>
 #include <cmath>
 
+// windows.h (pulled in by the Geode precompiled header) defines min/max macros that break std::min/std::max
+#ifdef min
+#undef min
+#endif
+#ifdef max
+#undef max
+#endif
+
 namespace rec {
 
 namespace {
