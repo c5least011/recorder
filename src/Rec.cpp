@@ -63,6 +63,10 @@ static bool runAndWait(std::wstring cmd, DWORD ms) {
 
 static std::wstring q(std::filesystem::path const& p) { return L"\"" + p.wstring() + L"\""; }
 
+static std::filesystem::path fsPath(asp::fs::Path const& p) {
+    return p.toStdPath().unwrapOr(std::filesystem::path{});
+}
+
 // ---------------------------------------------------------------- helpers
 void Recorder::notify(std::string const& msg, bool error) {
     Notification::create(msg, error ? NotificationIcon::Error : NotificationIcon::Success, 2.5f)->show();
@@ -101,14 +105,14 @@ void Recorder::toggle(Mode m) {
 
 bool Recorder::start(Mode m) {
     auto* mod = Mod::get();
-    m_ffmpeg = mod->getSettingValue<std::filesystem::path>("ffmpeg-path");
+    m_ffmpeg = fsPath(mod->getSettingValue<asp::fs::Path>("ffmpeg-path"));
     std::error_code ec;
     if (m_ffmpeg.empty() || !std::filesystem::exists(m_ffmpeg, ec)) { notify("Set ffmpeg.exe in the mod settings", true); return false; }
     m_w = int(mod->getSettingValue<int64_t>("width")) & ~1;
     m_h = int(mod->getSettingValue<int64_t>("height")) & ~1;
     m_fps = int(mod->getSettingValue<int64_t>("fps"));
     m_adaptive = mod->getSettingValue<bool>("adaptive");
-    m_dir = mod->getSaveDir() / "recordings";
+    m_dir = fsPath(mod->getSaveDir()) / "recordings";
     std::filesystem::create_directories(m_dir, ec);
     char ts[32]; std::time_t t = std::time(nullptr); std::strftime(ts, sizeof ts, "%Y%m%d_%H%M%S", std::localtime(&t));
     m_base = ts;
@@ -308,8 +312,8 @@ void Recorder::writerLive() {
 // ---------------------------------------------------------------- mux
 void Recorder::finishAsync(std::string base, Mode m, int fps, double duration, double videoT0, double micT0, double micOffset) {
     auto dir = m_dir; auto ff = m_ffmpeg; auto clicks = m_clicks;
-    std::string clickWav = Mod::get()->getSettingValue<std::filesystem::path>("click-sound").string();
-    std::string releaseWav = Mod::get()->getSettingValue<std::filesystem::path>("release-sound").string();
+    std::string clickWav = fsPath(Mod::get()->getSettingValue<asp::fs::Path>("click-sound")).string();
+    std::string releaseWav = fsPath(Mod::get()->getSettingValue<asp::fs::Path>("release-sound")).string();
     float vol = float(Mod::get()->getSettingValue<double>("click-volume"));
     bool autoSync = Mod::get()->getSettingValue<bool>("mic-autosync");
     float reduce = float(Mod::get()->getSettingValue<double>("mic-click-reduce"));
