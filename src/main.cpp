@@ -29,7 +29,8 @@ class $modify(RecScheduler, CCScheduler) {
 class $modify(RecGame, GJBaseGameLayer) {
     void handleButton(bool down, int button, bool isPlayer1) {
         GJBaseGameLayer::handleButton(down, button, isPlayer1);
-        if (PlayLayer::get() == this) rec::R().onClick(down);
+        // `this` is the modify-class type (RecGame*), compare as the common base GJBaseGameLayer*
+        if (static_cast<GJBaseGameLayer*>(PlayLayer::get()) == static_cast<GJBaseGameLayer*>(this)) rec::R().onClick(down);
     }
 };
 
