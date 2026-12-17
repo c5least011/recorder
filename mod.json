@@ -5,7 +5,7 @@
   "id": "c5least.recorder",
   "name": "GD Recorder",
   "developer": "c5least",
-  "description": "Live recorder (mic) + offline renderer with a click track synced to the physics ticks. F9 = live, F10 = offline.",
+  "description": "Live recorder (mic + auto-synced click track) + offline renderer with a click track synced to the physics ticks. F9 = live, F10 = offline.",
   "settings": {
     "ffmpeg-path": {
       "type": "file",
@@ -41,20 +41,40 @@
     "mic": { "type": "bool", "name": "Record microphone (live)", "default": true },
     "mic-offset": {
       "type": "int", "name": "Mic offset (ms)",
-      "description": "Positive = delay the mic. Calibrate once: click near the mic, compare click sound with the video.",
+      "description": "Manual extra offset, added on top of the automatic alignment. Positive = delay the mic.",
       "default": 0, "min": -1000, "max": 1000
     },
     "click-sound": {
-      "type": "file", "name": "Click sound (offline)",
+      "type": "file", "name": "Click sound",
       "description": "16-bit PCM .wav. Empty = built-in click.",
       "default": "",
       "control": { "dialog": "open", "filters": [ { "files": ["*.wav"], "description": "wav" } ] }
     },
     "release-sound": {
-      "type": "file", "name": "Release sound (offline)",
+      "type": "file", "name": "Release sound",
       "description": "16-bit PCM .wav. Empty = built-in release click.",
       "default": "",
       "control": { "dialog": "open", "filters": [ { "files": ["*.wav"], "description": "wav" } ] }
+    },
+    "live-click-sound": {
+      "type": "bool", "name": "Add click sounds in live mode",
+      "description": "Mixes the click / release sounds (exact game timing) on top of the mic.",
+      "default": true
+    },
+    "mic-autosync": {
+      "type": "bool", "name": "Auto-remove constant mic latency (live)",
+      "description": "Per-click sync always runs (each game click is matched to its own real click in the mic, so a changing input delay is handled). This option additionally removes the constant mic latency from the whole track. It only shifts the track, never cuts or edits audio.",
+      "default": true
+    },
+    "click-at-real": {
+      "type": "bool", "name": "Click sound at the real click (live)",
+      "description": "Off = the sound plays when the game registers the input (matches the video). On = it plays at the physical press found in the mic, for each click separately (falls back to the game time if not found).",
+      "default": false
+    },
+    "mic-click-reduce": {
+      "type": "float", "name": "Reduce real click in mic (live)",
+      "description": "0 = keep the real click. Otherwise only the high band of the detected click (about 20 ms, smooth fades) is attenuated, so voice and the rest are untouched. Nothing is touched where no click was clearly detected.",
+      "default": 0.6, "min": 0.0, "max": 1.0
     },
     "click-volume": { "type": "float", "name": "Click volume", "default": 0.8, "min": 0.0, "max": 1.0 }
   }

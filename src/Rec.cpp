@@ -1,9 +1,11 @@
 #include "Rec.hpp"
 #include "Clock.hpp"
+#include "MicSync.hpp"
 #include <Geode/Geode.hpp>
 #include <Geode/ui/Notification.hpp>
 #include <Geode/cocos/platform/CCGL.h>
 #include <chrono>
+#include <cmath>
 #include <ctime>
 #include <fstream>
 
@@ -309,34 +311,55 @@ void Recorder::finishAsync(std::string base, Mode m, int fps, double duration, d
     std::string clickWav = Mod::get()->getSettingValue<std::filesystem::path>("click-sound").string();
     std::string releaseWav = Mod::get()->getSettingValue<std::filesystem::path>("release-sound").string();
     float vol = float(Mod::get()->getSettingValue<double>("click-volume"));
+    bool autoSync = Mod::get()->getSettingValue<bool>("mic-autosync");
+    float reduce = float(Mod::get()->getSettingValue<double>("mic-click-reduce"));
+    bool liveClicks = Mod::get()->getSettingValue<bool>("live-click-sound");
+    bool anchorReal = Mod::get()->getSettingValue<bool>("click-at-real");
     (void)fps;
     std::thread([=] {
         auto video = dir / (base + ".video.mkv");
         auto out = dir / (base + ".mp4");
         std::filesystem::path audio;
-        std::wstring audioOpts;
+        std::wstring audioOpts = L" -shortest";
+        std::string info;
+        auto loadClicks = [&](std::vector<float>& c, std::vector<float>& r) {
+            c = loadWav(clickWav);   if (c.empty()) c = synthClick(true);
+            r = loadWav(releaseWav); if (r.empty()) r = synthClick(false);
+        };
         if (m == Mode::Offline) {
-            auto c = loadWav(clickWav);   if (c.empty()) c = synthClick(true);
-            auto r = loadWav(releaseWav); if (r.empty()) r = synthClick(false);
+            std::vector<float> c, r; loadClicks(c, r);
             audio = dir / (base + ".clicks.wav");                 // the separate, already synced audio
             saveWavMono16(audio.string(), buildClickTrack(clicks, duration, c, r, vol));
-            audioOpts = L" -shortest";
-        } else if (micT0 >= 0 && videoT0 >= 0) {
-            audio = dir / (base + ".mic.wav");
-            double off = (micT0 - videoT0) + micOffset;           // >0: the mic started later than the video
-            audioOpts = L" -itsoffset " + std::to_wstring(off);
+        } else {
+            std::vector<float> mic;
+            double start = 0;
+            if (micT0 >= 0 && videoT0 >= 0) {
+                mic = loadWav((dir / (base + ".mic.wav")).string());
+                start = (micT0 - videoT0) + micOffset;            // where mic sample 0 sits on the video timeline
+            }
+            if (!mic.empty() || liveClicks) {
+                MicSyncResult sync;
+                if (!mic.empty()) {
+                    sync = analyseMicClicks(mic, clicks, start, autoSync);
+                    info = " (mic clicks " + std::to_string(sync.detected) + "/" + std::to_string(sync.total) +
+                           ", input delay " + std::to_string(int(std::lround(sync.minDelay * 1000))) + ".." +
+                           std::to_string(int(std::lround(sync.maxDelay * 1000))) + " ms)";
+                }
+                std::vector<float> c, r;
+                if (liveClicks) loadClicks(c, r);
+                audio = dir / (base + ".live.wav");               // mic shifted onto the video clock + click track
+                saveWavMono16(audio.string(), buildLiveAudio(mic, start, sync, clicks, duration, c, r, liveClicks ? vol : 0.f, reduce, anchorReal));
+            }
         }
         std::wstring cmd = q(ff) + L" -y -i " + q(video);
         if (!audio.empty()) {
-            if (m == Mode::Live) cmd += audioOpts;               // -itsoffset must come before the audio input
-            cmd += L" -i " + q(audio) + L" -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k";
-            if (m == Mode::Offline) cmd += audioOpts;
+            cmd += L" -i " + q(audio) + L" -map 0:v -map 1:a -c:v copy -c:a aac -b:a 192k" + audioOpts;
         } else cmd += L" -c:v copy";
         cmd += L" " + q(out);
         bool ok = runAndWait(cmd, 600000);
         if (ok) { std::error_code ec; std::filesystem::remove(video, ec); }
-        Loader::get()->queueInMainThread([ok, out] {
-            Notification::create(ok ? "Saved: " + out.filename().string() : "Mux failed, the .video.mkv is kept",
+        Loader::get()->queueInMainThread([ok, out, info] {
+            Notification::create(ok ? "Saved: " + out.filename().string() + info : "Mux failed, the .video.mkv is kept",
                                  ok ? NotificationIcon::Success : NotificationIcon::Error, 4.f)->show();
         });
     }).detach();
