@@ -318,6 +318,8 @@ void Recorder::finishAsync(std::string base, Mode m, int fps, double duration, d
     float reduce = float(Mod::get()->getSettingValue<double>("mic-click-reduce"));
     bool liveClicks = Mod::get()->getSettingValue<bool>("live-click-sound");
     bool anchorReal = Mod::get()->getSettingValue<bool>("click-at-real");
+    bool realClick = Mod::get()->getSettingValue<bool>("click-real-sound");
+    float denoiseAmt = float(Mod::get()->getSettingValue<double>("mic-denoise"));
     (void)fps;
     std::thread([=] {
         auto video = dir / (base + ".video.mkv");
@@ -351,7 +353,10 @@ void Recorder::finishAsync(std::string base, Mode m, int fps, double duration, d
                 std::vector<float> c, r;
                 if (liveClicks) loadClicks(c, r);
                 audio = dir / (base + ".live.wav");               // mic shifted onto the video clock + click track
-                saveWavMono16(audio.string(), buildLiveAudio(mic, start, sync, clicks, duration, c, r, liveClicks ? vol : 0.f, reduce, anchorReal));
+                LiveOpts lo;
+                lo.volume = liveClicks ? vol : 0.f; lo.reduce = reduce; lo.denoise = denoiseAmt;
+                lo.anchorReal = anchorReal; lo.realClick = liveClicks && realClick;
+                saveWavMono16(audio.string(), buildLiveAudio(mic, start, sync, clicks, duration, c, r, lo));
             }
         }
         std::wstring cmd = q(ff) + L" -y -i " + q(video);

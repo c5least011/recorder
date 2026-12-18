@@ -1,6 +1,7 @@
 #include "MicSync.hpp"
 #include <algorithm>
 #include <cmath>
+#include <complex>
 
 // windows.h (pulled in by the Geode precompiled header) defines min/max macros that break std::min/std::max
 #ifdef min
@@ -58,6 +59,101 @@ std::vector<Transient> findTransients(std::vector<float> const& x) {
     return out;
 }
 
+using cf = std::complex<float>;
+
+struct Fft {
+    size_t n; std::vector<cf> tw; std::vector<size_t> rev;
+    explicit Fft(size_t n_) : n(n_), tw(n_ / 2), rev(n_) {
+        for (size_t k = 0; k < n / 2; ++k) tw[k] = std::polar(1.f, -6.2831853f * float(k) / float(n));
+        size_t lg = 0; while ((size_t(1) << lg) < n) ++lg;
+        for (size_t i = 0; i < n; ++i) { size_t r = 0; for (size_t b = 0; b < lg; ++b) if (i & (size_t(1) << b)) r |= size_t(1) << (lg - 1 - b); rev[i] = r; }
+    }
+    void run(std::vector<cf>& a, bool inv) const {
+        for (size_t i = 0; i < n; ++i) if (i < rev[i]) std::swap(a[i], a[rev[i]]);
+        for (size_t len = 2; len <= n; len <<= 1) {
+            size_t step = n / len, hl = len / 2;
+            for (size_t i = 0; i < n; i += len)
+                for (size_t j = 0; j < hl; ++j) {
+                    cf w = tw[j * step]; if (inv) w = std::conj(w);
+                    cf u = a[i + j], v = a[i + j + hl] * w;
+                    a[i + j] = u + v; a[i + j + hl] = u - v;
+                }
+        }
+        if (inv) for (auto& v : a) v /= float(n);
+    }
+};
+
+// Gentle spectral gate. Noise profile = 20th percentile of the power per bin over frames that are not near a click
+// (bias-corrected to the mean noise power).
+// Max reduction 14 dB * strength, fast open / slow close gains, smoothed across frequency: no hard gating, no "musical noise".
+// Frames touching a protected window (matched clicks) get gain 1.
+void denoise(std::vector<float>& x, float strength, std::vector<std::pair<long, long>> const& prot) {
+    const size_t N = 1024, H = 256, K = N / 2 + 1;
+    strength = std::min(strength, 1.f);
+    if (strength <= 0.f || x.size() < N * 8) return;
+    const float gmin = std::pow(10.f, -14.f * strength / 20.f), alpha = 1.f + 0.5f * strength;
+    Fft fft(N);
+    std::vector<float> win(N);
+    for (size_t i = 0; i < N; ++i) win[i] = 0.5f - 0.5f * std::cos(6.2831853f * float(i) / float(N));
+    std::vector<float> pad(x.size() + 2 * N, 0.f), ola(pad.size(), 0.f);
+    std::copy(x.begin(), x.end(), pad.begin() + long(N));
+    size_t nf = (pad.size() - N) / H + 1;
+    size_t ps = 0;
+    auto isProt = [&](size_t f) {
+        long s0 = long(f * H) - long(N), s1 = s0 + long(N);
+        while (ps < prot.size() && prot[ps].second < s0) ++ps;     // frames come in order
+        for (size_t k = ps; k < prot.size() && prot[k].first <= s1; ++k) if (prot[k].second >= s0) return true;
+        return false;
+    };
+    std::vector<cf> buf(N);
+    auto spectrum = [&](size_t f) {
+        for (size_t i = 0; i < N; ++i) buf[i] = cf(pad[f * H + i] * win[i], 0.f);
+        fft.run(buf, false);
+    };
+    // pass 1: noise profile
+    std::vector<std::vector<float>> samples;
+    size_t stride = std::max<size_t>(1, nf / 3000);
+    ps = 0;
+    for (size_t f = 0; f < nf; ++f) {
+        bool p = isProt(f);
+        if (p || f % stride) continue;
+        spectrum(f);
+        std::vector<float> P(K);
+        for (size_t k = 0; k < K; ++k) P[k] = std::norm(buf[k]);
+        samples.push_back(std::move(P));
+    }
+    if (samples.size() < 20) return;
+    std::vector<float> noise(K), col(samples.size());
+    for (size_t k = 0; k < K; ++k) {
+        for (size_t s = 0; s < samples.size(); ++s) col[s] = samples[s][k];
+        std::nth_element(col.begin(), col.begin() + long(col.size() / 5), col.end());
+        noise[k] = col[col.size() / 5] * 4.48f;     // 20th percentile of an exponential power distribution = 0.223 x mean
+    }
+    samples.clear(); samples.shrink_to_fit();
+    // pass 2: apply
+    std::vector<float> prev(K, 1.f), g(K), gs(K);
+    ps = 0;
+    for (size_t f = 0; f < nf; ++f) {
+        bool p = isProt(f);
+        spectrum(f);
+        for (size_t k = 0; k < K; ++k) {
+            float P = std::norm(buf[k]) + 1e-20f;
+            float gk = p ? 1.f : std::sqrt(std::max(gmin * gmin, 1.f - alpha * noise[k] / P));
+            gk = gk >= prev[k] ? gk : 0.6f * prev[k] + 0.4f * gk;          // fast open, slow close
+            prev[k] = gk; g[k] = gk;
+        }
+        for (size_t k = 0; k < K; ++k) {
+            float a = g[k == 0 ? 0 : k - 1], b = g[k], c = g[k + 1 < K ? k + 1 : K - 1];
+            gs[k] = 0.25f * a + 0.5f * b + 0.25f * c;
+        }
+        for (size_t k = 0; k < K; ++k) buf[k] *= gs[k];
+        for (size_t k = 1; k + 1 < K; ++k) buf[N - k] = std::conj(buf[k]);
+        fft.run(buf, true);
+        for (size_t i = 0; i < N; ++i) ola[f * H + i] += buf[i].real() * win[i];
+    }
+    for (size_t i = 0; i < x.size(); ++i) x[i] = ola[i + N] / 1.5f;       // sum of hann^2 at 75% overlap = 1.5
+}
+
 double median(std::vector<double> v) {
     std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
     return v[v.size() / 2];
@@ -113,7 +209,7 @@ MicSyncResult analyseMicClicks(std::vector<float> const& mic, std::vector<ClickE
 std::vector<float> buildLiveAudio(std::vector<float> const& mic, double micStartInVideo, MicSyncResult const& sync,
                                   std::vector<ClickEvent> const& ev, double duration,
                                   std::vector<float> const& click, std::vector<float> const& release,
-                                  float volume, float reduce, bool anchorReal) {
+                                  LiveOpts const& o) {
     std::vector<float> out(size_t(std::max(0.0, duration) * kRate) + kRate / 2, 0.f);
     long shift = long(std::llround((micStartInVideo + sync.autoShift) * kRate));
     for (size_t i = 0; i < mic.size(); ++i) {              // pure copy: no gating, no gain change
@@ -121,16 +217,27 @@ std::vector<float> buildLiveAudio(std::vector<float> const& mic, double micStart
         if (k >= 0 && k < (long)out.size()) out[size_t(k)] = mic[i];
     }
 
-    if (reduce > 0.f) {                                    // tame each matched real click, high band only
-        reduce = std::min(reduce, 1.f);
+    if (o.denoise > 0.f) {                                 // clicks are protected, so they stay intact
+        std::vector<std::pair<long, long>> prot;
+        for (double t : sync.realT) if (t >= 0) { long c = long(std::llround(t * kRate)); prot.push_back({c - long(0.005 * kRate), c + long(0.030 * kRate)}); }
+        std::sort(prot.begin(), prot.end());
+        denoise(out, o.denoise, prot);
+    }
+
+    float removal = o.realClick ? 1.f : std::min(o.reduce, 1.f);
+    if (removal > 0.f) {                                   // lift the high band of each matched real click
         const float alpha = 1.f - std::exp(-6.2831853f * 1500.f / kRate);
         const long pre = long(0.003 * kRate), flat = long(0.006 * kRate), tail = long(0.022 * kRate), warm = 256;
-        std::vector<float> low;
-        for (double t : sync.realT) {
+        std::vector<float> low, ins;
+        if (o.realClick) ins.assign(out.size(), 0.f);
+        for (size_t k = 0; k < sync.realT.size() && k < ev.size(); ++k) {
+            double t = sync.realT[k];
             if (t < 0) continue;
             long c = long(std::llround(t * kRate));
             long a = c - pre, b = c + tail;
             if (a < warm || b >= (long)out.size()) continue;
+            long sh = 0;
+            if (o.realClick && !o.anchorReal) sh = long(std::llround((ev[k].t - t) * kRate));   // move to the game's input time
             low.assign(size_t(b - a + warm + 1), 0.f);
             float y = out[size_t(a - warm)];
             for (long i = a - warm; i <= b; ++i) { y += alpha * (out[size_t(i)] - y); low[size_t(i - (a - warm))] = y; }
@@ -139,19 +246,24 @@ std::vector<float> buildLiveAudio(std::vector<float> const& mic, double micStart
                 if (i < c) w = 0.5 - 0.5 * std::cos(3.14159265 * double(i - a) / double(pre));
                 else if (i < c + flat) w = 1.0;
                 else w = 0.5 + 0.5 * std::cos(3.14159265 * double(i - c - flat) / double(tail - flat));
-                float l = low[size_t(i - (a - warm))], x = out[size_t(i)];
-                out[size_t(i)] = l + (x - l) * float(1.0 - reduce * w);
+                float l = low[size_t(i - (a - warm))];
+                float snip = (out[size_t(i)] - l) * float(w);             // the click's high band, smoothly windowed
+                out[size_t(i)] -= removal * snip;
+                if (o.realClick) { long j = i + sh; if (j >= 0 && j < (long)out.size()) ins[size_t(j)] += snip * o.volume; }
             }
         }
+        if (o.realClick) for (size_t i = 0; i < out.size(); ++i) out[i] += ins[i];
     }
 
-    for (size_t k = 0; k < ev.size(); ++k) {
+    for (size_t k = 0; k < ev.size(); ++k) {               // synthetic sound: everything the real click did not cover
         auto const& e = ev[k];
         auto const& s = e.down ? click : release;
-        if (e.t < 0) continue;
-        double t = (anchorReal && k < sync.realT.size() && sync.realT[k] >= 0) ? sync.realT[k] : e.t;
+        if (e.t < 0 || s.empty() || o.volume <= 0.f) continue;
+        bool matched = k < sync.realT.size() && sync.realT[k] >= 0;
+        if (o.realClick && matched) continue;
+        double t = (o.anchorReal && matched) ? sync.realT[k] : e.t;
         size_t at = size_t(std::max(0.0, t) * kRate);
-        for (size_t i = 0; i < s.size() && at + i < out.size(); ++i) out[at + i] += s[i] * volume;
+        for (size_t i = 0; i < s.size() && at + i < out.size(); ++i) out[at + i] += s[i] * o.volume;
     }
     return out;
 }

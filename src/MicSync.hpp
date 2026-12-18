@@ -18,14 +18,21 @@ struct MicSyncResult {
 MicSyncResult analyseMicClicks(std::vector<float> const& mic, std::vector<ClickEvent> const& ev,
                                double micStartInVideo, bool wantAlign);
 
-// Final live track on the video timeline = mic (shifted by the constant latency only) + click sounds.
-//  anchorReal=false: sound at the game's input time (matches what the video shows).
-//  anchorReal=true : sound at the real physical click (per click), game time if that click was not found.
-//  reduce (0..1): attenuates only the HIGH band of each *matched* real click (~20 ms, smooth fades). Voice body,
-//  and everything where no click was matched, stays bit-identical.
+struct LiveOpts {
+    float volume = 1.f;         // click sounds (synthetic or moved real ones)
+    float reduce = 0.f;         // 0..1, attenuate matched real click's high band (only when not moving it)
+    float denoise = 0.f;        // 0..1, gentle stationary-noise reduction, off at 0
+    bool anchorReal = false;    // click sound at the physical press instead of the game's input time
+    bool realClick = false;     // use the user's REAL click (high band cut out of the mic and moved to the input time)
+};
+
+// Final live track on the video timeline = mic (shifted by the constant latency) [+ gentle denoise] + click sounds.
+//  Real-click mode: for each matched click only the high band (>1.5 kHz, ~20 ms, smooth fades) is lifted out of the
+//  mic and re-inserted at the game's input time. Voice (low band) never moves. Unmatched clicks fall back to the
+//  synthetic sound. Denoise never touches the ~35 ms around a matched click.
 std::vector<float> buildLiveAudio(std::vector<float> const& mic, double micStartInVideo, MicSyncResult const& sync,
                                   std::vector<ClickEvent> const& ev, double duration,
                                   std::vector<float> const& click, std::vector<float> const& release,
-                                  float volume, float reduce, bool anchorReal);
+                                  LiveOpts const& o);
 
 } // namespace rec

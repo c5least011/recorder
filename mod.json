@@ -66,6 +66,16 @@
       "description": "Per-click sync always runs (each game click is matched to its own real click in the mic, so a changing input delay is handled). This option additionally removes the constant mic latency from the whole track. It only shifts the track, never cuts or edits audio.",
       "default": true
     },
+    "click-real-sound": {
+      "type": "bool", "name": "Use my real click sound (live)",
+      "description": "Cuts the high band of each real click out of the raw mic and re-inserts it at the game's input time, per click. Voice is never moved. Clicks that were not found in the mic fall back to the synthetic sound.",
+      "default": true
+    },
+    "mic-denoise": {
+      "type": "float", "name": "Mic noise reduction (live)",
+      "description": "Gentle stationary-noise reduction (0 = off, up to -14 dB). Never touches the ~35 ms around a click. The raw mic is always kept as <name>.mic.wav.",
+      "default": 0.5, "min": 0.0, "max": 1.0
+    },
     "click-at-real": {
       "type": "bool", "name": "Click sound at the real click (live)",
       "description": "Off = the sound plays when the game registers the input (matches the video). On = it plays at the physical press found in the mic, for each click separately (falls back to the game time if not found).",
