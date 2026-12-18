@@ -49,6 +49,8 @@ private:
     void deliver(int pbo, double ts);
     void flushPending();
     void push(Frame&& f);
+    std::vector<uint8_t> takeBuf();
+    void giveBuf(std::vector<uint8_t>&& b);
     void writerLive();
     void writerOffline();
     void finishAsync(std::string base, Mode m, int fps, double duration, double videoT0, double micT0, double micOffset);
@@ -62,10 +64,10 @@ private:
     std::string m_base;
 
     // GL
-    unsigned m_fbo = 0, m_tex = 0, m_pbo[2] = {0, 0};
-    int m_cur = 0;
-    bool m_primed = false;
-    double m_pboTs[2] = {0, 0};
+    static constexpr int kPbo = 3;               // ring of readback buffers: the GPU gets 2 frames of slack before we map
+    unsigned m_fbo = 0, m_tex = 0, m_pbo[kPbo] = {0, 0, 0};
+    int m_head = 0, m_pending = 0;               // next slot to write / reads issued but not delivered yet
+    double m_pboTs[kPbo] = {0, 0, 0};
     uint64_t m_swaps = 0, m_dropped = 0;
     bool m_skipToggle = false;
 
@@ -81,6 +83,7 @@ private:
     std::mutex m_mx;
     std::condition_variable m_cv, m_cvSpace;
     std::deque<Frame> m_q;
+    std::vector<std::vector<uint8_t>> m_pool;    // recycled frame buffers (no 8 MB allocation per frame)
     bool m_end = false;
     size_t m_cap = 8;
     uint64_t m_written = 0;

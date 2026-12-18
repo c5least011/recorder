@@ -1,4 +1,5 @@
 #include "Rec.hpp"
+#include <cstring>
 #include "Clock.hpp"
 #include "MicSync.hpp"
 #include <Geode/Geode.hpp>
@@ -111,8 +112,15 @@ bool Recorder::start(Mode m) {
     m_h = int(mod->getSettingValue<int64_t>("height")) & ~1;
     m_fps = int(mod->getSettingValue<int64_t>("fps"));
     m_adaptive = mod->getSettingValue<bool>("adaptive");
-    m_dir = toFs(mod->getSaveDir() / "recordings");
+    auto defDir = toFs(mod->getSaveDir() / "recordings");
+    auto custom = toFs(mod->getSettingValue<asp::fs::Path>("output-dir"));
+    m_dir = custom.empty() ? defDir : custom;
     std::filesystem::create_directories(m_dir, ec);
+    if (ec || !std::filesystem::is_directory(m_dir, ec)) {
+        notify("Output folder is not usable, using the default one", true);
+        m_dir = defDir;
+        std::filesystem::create_directories(m_dir, ec);
+    }
     char ts[32]; std::time_t t = std::time(nullptr); std::strftime(ts, sizeof ts, "%Y%m%d_%H%M%S", std::localtime(&t));
     m_base = ts;
     m_mode = m;                                   // ffmpegCmd reads it
@@ -123,9 +131,11 @@ bool Recorder::start(Mode m) {
         m_micOn = m_mic.start((m_dir / (m_base + ".mic.wav")).string());
         if (!m_micOn) notify("Microphone unavailable, recording without it", true);
     }
-    m_q.clear(); m_end = false; m_written = 0; m_dropped = 0; m_swaps = 0; m_primed = false; m_cur = 0;
+    m_q.clear(); m_end = false; m_written = 0; m_dropped = 0; m_swaps = 0; m_head = 0; m_pending = 0; m_pool.clear();
     m_videoT0 = -1.0; m_clicks.clear(); m_skipToggle = false;
-    m_cap = m == Mode::Live ? 8 : 4;
+    // live: absorb encoder / disk hiccups in a ~384 MB queue instead of dropping frames; offline: small, it blocks the game
+    size_t frameBytes = size_t(m_w) * size_t(m_h) * 4;
+    m_cap = m == Mode::Live ? std::clamp<size_t>((size_t(384) << 20) / frameBytes, 8, 60) : 6;
     m_writer = std::thread(m == Mode::Live ? &Recorder::writerLive : &Recorder::writerOffline, this);
     notify(m == Mode::Live ? "Live recording started (F9 to stop)" : "Offline render started (F10 to stop)");
     return true;
@@ -153,7 +163,7 @@ void Recorder::stop() {
             f << (i ? "," : "") << "{\"t\":" << m_clicks[i].t << ",\"down\":" << (m_clicks[i].down ? "true" : "false") << "}";
         f << "]";
     }
-    notify("Finishing the file...");
+    notify(m_dropped ? "Finishing the file... (" + std::to_string(m_dropped) + " frames dropped: encoder too slow, try a faster preset / lower resolution / GPU codec)" : std::string("Finishing the file..."));
     finishAsync(m_base, m, m_fps, duration, m_videoT0, m_micOn ? micT0 : -1.0,
                 double(Mod::get()->getSettingValue<int64_t>("mic-offset")) / 1000.0);
 }
@@ -181,9 +191,9 @@ void Recorder::initGL(int w, int h) {
     glGenFramebuffers(1, &m_fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, m_fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, m_tex, 0);
-    glGenBuffers(2, m_pbo);
+    glGenBuffers(kPbo, m_pbo);
     GLint prevPbo = 0; glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPbo);
-    for (int i = 0; i < 2; ++i) {
+    for (int i = 0; i < kPbo; ++i) {
         glBindBuffer(GL_PIXEL_PACK_BUFFER, m_pbo[i]);
         glBufferData(GL_PIXEL_PACK_BUFFER, size_t(w) * h * 4, nullptr, GL_STREAM_READ);
     }
@@ -195,37 +205,57 @@ void Recorder::initGL(int w, int h) {
 void Recorder::freeGL() {
     if (m_fbo) { glDeleteFramebuffers(1, &m_fbo); m_fbo = 0; }
     if (m_tex) { glDeleteTextures(1, &m_tex); m_tex = 0; }
-    if (m_pbo[0]) { glDeleteBuffers(2, m_pbo); m_pbo[0] = m_pbo[1] = 0; }
+    if (m_pbo[0]) { glDeleteBuffers(kPbo, m_pbo); for (auto& b : m_pbo) b = 0; }
+}
+
+std::vector<uint8_t> Recorder::takeBuf() {
+    std::lock_guard<std::mutex> g(m_mx);
+    if (m_pool.empty()) return {};
+    auto b = std::move(m_pool.back()); m_pool.pop_back();
+    return b;
+}
+
+void Recorder::giveBuf(std::vector<uint8_t>&& b) {
+    std::lock_guard<std::mutex> g(m_mx);
+    if (m_pool.size() < m_cap + 4) m_pool.push_back(std::move(b));
 }
 
 void Recorder::push(Frame&& f) {
     std::unique_lock<std::mutex> g(m_mx);
     if (m_mode == Mode::Offline) {
         m_cvSpace.wait(g, [&] { return m_q.size() < m_cap || m_end; });   // back-pressure: the game slows down, no frame is lost
-    } else if (m_q.size() >= m_cap) { ++m_dropped; return; }               // live: never stall the game
+    } else if (m_q.size() >= m_cap) {                                      // live: never stall the game
+        ++m_dropped;
+        if (m_pool.size() < m_cap + 4) m_pool.push_back(std::move(f.px));
+        return;
+    }
     m_q.push_back(std::move(f));
     g.unlock();
     m_cv.notify_one();
 }
 
-// copy the pixels of an already finished async read into a Frame
+// copy the pixels of an already finished async read into a (recycled) Frame buffer
 void Recorder::deliver(int pbo, double ts) {
     glBindBuffer(GL_PIXEL_PACK_BUFFER, m_pbo[pbo]);
     if (auto* p = static_cast<const uint8_t*>(glMapBuffer(GL_PIXEL_PACK_BUFFER, GL_READ_ONLY))) {
-        Frame f; f.ts = ts;
-        f.px.assign(p, p + size_t(m_w) * m_h * 4);
+        size_t sz = size_t(m_w) * size_t(m_h) * 4;
+        Frame f; f.ts = ts; f.px = takeBuf();
+        f.px.resize(sz);                                   // no-op for a recycled buffer
+        std::memcpy(f.px.data(), p, sz);
         glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
         push(std::move(f));
     }
 }
 
 void Recorder::flushPending() {
-    if (!m_primed || !m_fbo) return;
+    if (m_pending <= 0 || !m_fbo) return;
     GLint prevPbo = 0; glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &prevPbo);
-    int last = (m_cur + 1) % 2;            // the read issued by the previous capture
-    deliver(last, m_pboTs[last]);
+    while (m_pending > 0) {                                // oldest first
+        int slot = (m_head - m_pending + kPbo) % kPbo;
+        deliver(slot, m_pboTs[slot]);
+        --m_pending;
+    }
     glBindBuffer(GL_PIXEL_PACK_BUFFER, prevPbo);
-    m_primed = false;
 }
 
 void Recorder::onSwap() {
@@ -254,14 +284,16 @@ void Recorder::onSwap() {
     glBlitFramebuffer(vp[0], vp[1], vp[0] + vp[2], vp[1] + vp[3], 0, m_h, m_w, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
 
     glBindFramebuffer(GL_READ_FRAMEBUFFER, m_fbo);
-    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_pbo[m_cur]);
+    glBindBuffer(GL_PIXEL_PACK_BUFFER, m_pbo[m_head]);
     glReadPixels(0, 0, m_w, m_h, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);   // async into the PBO
-    m_pboTs[m_cur] = ts;
+    m_pboTs[m_head] = ts;
     if (m_videoT0 < 0) m_videoT0 = ts;
-
-    if (m_primed) { int prev = (m_cur + 1) % 2; deliver(prev, m_pboTs[prev]); }   // one frame later: the GPU is done with it
-    m_primed = true;
-    m_cur = (m_cur + 1) % 2;
+    m_head = (m_head + 1) % kPbo;
+    ++m_pending;
+    if (m_pending >= kPbo) {                                            // deliver the read issued 2 frames ago: the GPU is long done with it
+        deliver(m_head, m_pboTs[m_head]);
+        --m_pending;
+    }
     ++m_swaps;
 
     glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
@@ -283,6 +315,7 @@ void Recorder::writerOffline() {
         m_cvSpace.notify_one();
         if (!m_pipe.write(f.px.data(), f.px.size())) return;
         ++m_written;
+        giveBuf(std::move(f.px));
     }
 }
 
@@ -303,6 +336,7 @@ void Recorder::writerLive() {
             if (!m_pipe.write(last.px.data(), last.px.size())) return;
             ++m_written; next += step;
         }
+        giveBuf(std::move(last.px));
         last = std::move(f);
     }
     if (have && m_pipe.write(last.px.data(), last.px.size())) ++m_written;
@@ -322,6 +356,7 @@ void Recorder::finishAsync(std::string base, Mode m, int fps, double duration, d
     float denoiseAmt = float(Mod::get()->getSettingValue<double>("mic-denoise"));
     (void)fps;
     std::thread([=] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);   // analysis / denoise must not hitch the game
         auto video = dir / (base + ".video.mkv");
         auto out = dir / (base + ".mp4");
         std::filesystem::path audio;

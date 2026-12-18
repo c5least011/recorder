@@ -14,6 +14,12 @@
       "default": "",
       "control": { "dialog": "open", "filters": [ { "files": ["*.exe"], "description": "ffmpeg" } ] }
     },
+    "output-dir": {
+      "type": "folder",
+      "name": "Output folder",
+      "description": "Where recordings are saved (video, mic.wav, clicks.json and the final .mp4). Empty = the mod's default 'recordings' folder. Falls back to it if the folder is not usable.",
+      "default": ""
+    },
     "width":  { "type": "int", "name": "Output width",  "default": 1920, "min": 320, "max": 7680 },
     "height": { "type": "int", "name": "Output height", "default": 1080, "min": 240, "max": 4320 },
     "fps":    { "type": "int", "name": "Output FPS",    "default": 60,   "min": 15,  "max": 480 },
